@@ -1,11 +1,18 @@
 name: Update userscript metadata
 
+# Edit src/Neonpen.js; Neonpen.user.js is its minified build.
+# Bump: [major] +1.0, [minor] or "feat" +0.1, otherwise +0.0.1
 on:
   push:
     branches: [main]
     paths:
-      - 'Userscripts/Universal Text Highlighter.js'
+      - 'Userscripts/src/Neonpen.js'
   workflow_dispatch:
+    inputs:
+      level:
+        type: choice
+        options: [patch, minor, major]
+        default: patch
 
 permissions:
   contents: write
@@ -23,11 +30,14 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
+          fetch-depth: 0
 
-      - name: Update metadata and push
+      - name: Bump version, minify and push
         shell: bash
         env:
-          TZ: Asia/Seoul
+          LEVEL: ${{ inputs.level }}
+          MESSAGE: ${{ github.event.head_commit.message }}
+          BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
@@ -39,33 +49,70 @@ jobs:
             git reset --hard origin/main
 
             python3 - <<'PY'
-          from datetime import datetime
-          from pathlib import Path
+          import os
           import re
-          from zoneinfo import ZoneInfo
+          import subprocess
+          from pathlib import Path
 
-          path = Path('Userscripts/Universal Text Highlighter.js')
-          original = path.read_bytes()
-          updated = original
-          now = datetime.now(ZoneInfo('Asia/Seoul'))
-          header_end = original.find(b'// ==/UserScript==')
-          if header_end < 0:
-              raise SystemExit('Missing userscript metadata block')
-          header, count = re.subn(
-              rb'(?m)^(// @version[^\S\r\n]+)[^\r\n]*',
-              lambda match: match[1] + now.strftime('%Y.%m.%d').encode('ascii'),
-              original[:header_end],
+          path = Path('Userscripts/src/Neonpen.js')
+          output = Path('Userscripts/Neonpen.user.js')
+          end = b'// ==/UserScript==\n'
+          pattern = re.compile(rb'(?m)^(// @version[^\S\r\n]+)(\d+(?:\.\d+){0,2})[^\S\r\n]*$')
+
+          def find(source):
+              return pattern.search(source.partition(end)[0])
+
+          source = path.read_bytes()
+          match = find(source)
+          if not match:
+              raise SystemExit('Missing or invalid @version')
+
+          # Keep a version that was edited by hand.
+          before = os.environ['BEFORE']
+          if before:
+              old = subprocess.run(['git', 'show', f'{before}:{path}'], capture_output=True)
+              old_match = find(old.stdout)
+              edited = old_match and old_match[2] != match[2]
+          else:
+              edited = False
+
+          message = os.environ['MESSAGE']
+          level = os.environ['LEVEL'] or (
+              'major' if '[major]' in message else
+              'minor' if '[minor]' in message or message.startswith('feat') else
+              'patch'
           )
-          if count != 1:
-              raise SystemExit(f'Expected exactly one @version header; got {count}')
-          updated = header + original[header_end:]
-          if updated != original:
-              path.write_bytes(updated)
-          PY
+          version = match[2].decode()
+          major, minor, patch = ([int(n) for n in match[2].split(b'.')] + [0, 0])[:3]
+          if edited:
+              pass
+          elif level == 'major':
+              version = f'{major + 1}.0'
+          elif level == 'minor':
+              version = f'{major}.{minor + 1}'
+          else:
+              version = f'{major}.{minor}.{patch + 1}'
 
-            git add -- "Userscripts/Universal Text Highlighter.js"
+          source = source[:match.start(2)] + version.encode() + source[match.end(2):]
+          path.write_bytes(source)
+
+          # Collapse CSS in multi-line templates; terser leaves them as is.
+          def collapse(template):
+              if b'\n' not in template[0]:
+                  return template[0]
+              css = re.sub(rb'/\*.*?\*/', b'', template[0], flags=re.S)
+              return re.sub(rb'\s*([{};,])\s*', rb'\1', re.sub(rb'\s+', b' ', css))
+
+          header, _, body = source.partition(end)
+          output.write_bytes(header + end + b'\n')
+          Path('/tmp/body.js').write_bytes(re.sub(rb'`[^`]*`', collapse, body))
+          PY
+            npx --yes terser@5.51.4 /tmp/body.js --compress --mangle >> Userscripts/Neonpen.user.js
+            node --check Userscripts/Neonpen.user.js
+
+            git add -- Userscripts/src/Neonpen.js Userscripts/Neonpen.user.js
             if git diff --cached --quiet; then
-              echo 'Metadata is already current; no commit needed.'
+              echo 'Version is already current; no commit needed.'
               exit 0
             fi
             git commit -m 'chore: update userscript version'
